@@ -17,16 +17,19 @@
 
 #include "cidr-ping.h"
 #include "wireguard.h"
+#include "text-util.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #ifndef _WIN32
 #include <dirent.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -42,29 +45,19 @@ typedef int sock_len_t;
 #endif
 
 // ---------------------------------------------------------------------------
-// cidr-ping.cpp 中这些函数具有外部链接但未在头文件中声明，这里补上声明用于测试。
-// 签名必须与源文件完全一致，否则链接时报错。
+// cidr-ping.cpp 的这些函数/常量现在由 cidr-ping.h 公开导出，测试直接用它，
+// 不再自己镜像一份，避免签名漂移导致「测试测的是另一套语义」。
 // ---------------------------------------------------------------------------
-int  parse_ipv4_prefix(const char *prefix_str, unsigned int *ipv4_addr, int *prefix_len);
-int  parse_ipv6_prefix(const char *prefix_str, unsigned char *prefix, int *prefix_len);
-void generate_random_ipv4(unsigned int ipv4_addr, int prefix_len, char *output, size_t output_size);
-void generate_random_ipv6(const unsigned char *prefix, int prefix_len, char *output, size_t output_size);
-int  test_telnet_delay(const char *hostname, int port, double *delay_ms);
-int  test_udp_delay(const char *hostname, int port, const unsigned char *payload,
-                    size_t payload_len, double *delay_ms,
-                    unsigned char *resp_type, double budget_ms);
-int  test_target_delay(const char *hostname, int port, int protocol,
-                       const unsigned char *udp_payload, size_t udp_payload_len,
-                       double *delay_ms, unsigned char *resp_type, double budget_ms);
 
-// 与 cidr-ping.cpp 内部的返回码 / 协议枚举保持一致
-// （这些符号没有导出到头文件，测试侧只能自己镜像一份）
-static const int RP_OK          = 0;
-static const int RP_UDP_TIMEOUT = -5;
-static const int RP_UDP_ICMP    = -6;
+// 与 cidr-ping.cpp 的返回码 / 协议枚举保持一致（头文件已导出 CP_* 宏）
+static const int RP_OK          = CP_OK;
+static const int RP_UDP_TIMEOUT = CP_ERR_UDP_TIMEOUT;
+static const int RP_UDP_ICMP    = CP_ERR_UDP_ICMP;
 static const int RP_PROTO_TCP   = 0;
 static const int RP_PROTO_UDP   = 1;
 static const int RP_PROTO_WG    = 2;
+static const int RP_ERR_TIMEOUT = CP_ERR_TIMEOUT;
+static const int RP_ERR_NO_ADDR = CP_ERR_NO_ADDR;
 
 // UDP / WireGuard 的超时预算（毫秒），与 cidr-ping.cpp 的默认值一致
 static const double RP_BUDGET_MS = 1000.0;
@@ -143,6 +136,7 @@ static int count_csv_rows(const char *path) {
             (unsigned char)p[2] == 0xBF) {
             p += 3;
         }
+        if (p[0] == '\0') continue; // 只有 BOM 的空文件不算数据行
         if (strncmp(p, "ip,ip_with_brackets", 19) == 0) continue; // 表头
         ++rows;
     }
@@ -263,15 +257,17 @@ struct UdpEchoServer {
     std::atomic<int> last_first;  // 最近一次收到的报文首字节
     std::atomic<unsigned long long> last_head64; // 最近一次收到报文的前 8 字节（小端打包）
     std::atomic<int> reply_first; // 回包首字节，默认 'p'（整体即 "pong"）
+    std::atomic<int> reply_len;   // 回包长度，默认 4；WG 用例可设为 92/64 构造合法报文
     std::thread th;
 
     UdpEchoServer() : fd(SOCK_INVALID), port(0), stop(false), recv_count(0),
-                      last_len(-1), last_first(-1), last_head64(0), reply_first('p') {}
+                      last_len(-1), last_first(-1), last_head64(0),
+                      reply_first('p'), reply_len(4) {}
 
     static void run(sock_t fd, std::atomic<bool> *stop_flag, std::atomic<int> *counter,
                     std::atomic<int> *last_len, std::atomic<int> *last_first,
                     std::atomic<unsigned long long> *last_head64,
-                    std::atomic<int> *reply_first) {
+                    std::atomic<int> *reply_first, std::atomic<int> *reply_len) {
         while (!stop_flag->load()) {
             fd_set rfds;
             FD_ZERO(&rfds);
@@ -297,11 +293,16 @@ struct UdpEchoServer {
             }
             last_head64->store(head);
 
-            // 回包内容固定（首字节可配），客户端只关心“有没有回包”和往返耗时
-            char out[4];
+            // 回包内容固定（首字节可配、长度可配），客户端只关心“有没有回包”和往返耗时。
+            // reply_len=92 且首字节 0x02 时，就是一个结构合法的 WireGuard 握手响应。
+            char out[256];
+            memset(out, 0, sizeof(out));
+            int rlen = reply_len->load();
+            if (rlen < 1) rlen = 1;
+            if (rlen > (int)sizeof(out)) rlen = (int)sizeof(out);
             out[0] = (char)(reply_first->load() & 0xff);
-            memcpy(out + 1, "ong", 3);
-            sendto(fd, out, sizeof(out), 0, (struct sockaddr *)&from, flen);
+            if (rlen == 4) memcpy(out + 1, "ong", 3); // 旧用例的 "pong"
+            sendto(fd, out, rlen, 0, (struct sockaddr *)&from, flen);
         }
     }
 
@@ -338,7 +339,7 @@ struct UdpEchoServer {
         last_head64.store(0);
         stop.store(false);
         th = std::thread(run, fd, &stop, &recv_count, &last_len, &last_first,
-                         &last_head64, &reply_first);
+                         &last_head64, &reply_first, &reply_len);
         return true;
     }
 
@@ -615,6 +616,7 @@ static void test_fd_leak_regression() {
     int fds_before = count_open_fds();
 #else
     int fds_before = -1;
+    (void)fds_before; // Windows 上没有 /proc/self/fd，只用它占位
 #endif
 
     const int kRounds = 1200; // 故意超过 FD_SETSIZE(1024)
@@ -962,6 +964,13 @@ static void test_wireguard_primitives() {
                              "3d7d03d408fbc5a69c28a1f237a6be6387273db104002a892278305905a3c558"
                              "45adcffe878ddbe19d2115ab93a373ac405212f8baf098ce405cb46395c59b52"
                              "13cd6afa4dea5ed377ecb2bfa4cfdce9716109473dbdcf154e6e253e747918368410"));
+
+        // 接口健壮性：空指针与长度求溢出必须安全返回 false
+        CHECK(!wg_x25519(NULL, a, bpub));
+        CHECK(!wg_x25519(shared, NULL, bpub));
+        CHECK(!wg_x25519(shared, a, NULL));
+        unsigned char dummy[1] = {0};
+        CHECK(!wg_aead_encrypt(ct, key, 0, dummy, 0, dummy, (size_t)-1 - 4));
     }
 }
 
@@ -1075,7 +1084,9 @@ static void test_wg_protocol_flags() {
     CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--udp-timeout=99999",
                                                "127.0.0.1", "1", "1"}), 1);
 
-    // ⑤ 回声服务把回包首字节设成 0x02，模拟真实握手响应
+    // ⑤ 回声服务回一个「结构合法」的 WireGuard 握手响应：
+    //    92 字节、首字节 0x02、reserved 全 0。仅首字节是 0x02 的 4 字节报文
+    //    不再被当成 WG 端点（见下面的负向用例）。
     UdpEchoServer echo;
     if (!echo.start()) {
         ++g_fail;
@@ -1083,6 +1094,7 @@ static void test_wg_protocol_flags() {
         return;
     }
     echo.reply_first.store(WG_MSG_HANDSHAKE_RESPONSE);
+    echo.reply_len.store(92);
 
     // 分发函数：PROTO_WG 走 UDP 传输，并且要把回包首字节带回来
     {
@@ -1098,6 +1110,58 @@ static void test_wg_protocol_flags() {
         CHECK_EQ((int)rt, WG_MSG_HANDSHAKE_RESPONSE); // resp_type 真的被填了
         CHECK_EQ(echo.last_len.load(), (int)WG_HANDSHAKE_LEN);
         CHECK_EQ(echo.last_first.load(), WG_MSG_HANDSHAKE_INITIATION);
+    }
+
+    // ⑤b 「首字节 0x02、但长度不是 92」的报文必须被拒绝：它不可能是握手响应
+    {
+        UdpEchoServer fake;
+        if (!fake.start()) {
+            ++g_fail;
+            printf("   [FAIL] 无法开启假 WG 回声服务\n");
+        } else {
+            fake.reply_first.store(WG_MSG_HANDSHAKE_RESPONSE);
+            fake.reply_len.store(4); // 旧版会把它当成功，现在必须拒绝
+
+            unsigned char pkt[WG_HANDSHAKE_LEN];
+            memset(pkt, 0, sizeof(pkt));
+            pkt[0] = WG_MSG_HANDSHAKE_INITIATION;
+
+            double ms = -1.0;
+            unsigned char rt = 0;
+            int rc = test_target_delay("127.0.0.1", fake.port, RP_PROTO_WG, pkt,
+                                       sizeof(pkt), &ms, &rt, 300.0);
+            printf("   4 字节假 0x02 回包: 返回码 %d（必须非 0）\n", rc);
+            CHECK(rc != RP_OK);
+
+            // 同样的报文在普通 UDP 模式下仍然算「收到回包」
+            double d = -1.0;
+            CHECK_EQ(test_target_delay("127.0.0.1", fake.port, RP_PROTO_UDP, pkt,
+                                       sizeof(pkt), &d, NULL, 300.0), RP_OK);
+            fake.finish();
+        }
+    }
+
+    // ⑤c cookie reply（64 字节、首字节 0x03）是合法 WG 报文，应判成功
+    {
+        UdpEchoServer cookie;
+        if (!cookie.start()) {
+            ++g_fail;
+            printf("   [FAIL] 无法开启 cookie 回声服务\n");
+        } else {
+            cookie.reply_first.store(WG_MSG_COOKIE_REPLY);
+            cookie.reply_len.store(64);
+
+            unsigned char pkt[WG_HANDSHAKE_LEN];
+            memset(pkt, 0, sizeof(pkt));
+            pkt[0] = WG_MSG_HANDSHAKE_INITIATION;
+
+            double ms = -1.0;
+            unsigned char rt = 0;
+            CHECK_EQ(test_target_delay("127.0.0.1", cookie.port, RP_PROTO_WG, pkt,
+                                       sizeof(pkt), &ms, &rt, RP_BUDGET_MS), RP_OK);
+            CHECK_EQ((int)rt, WG_MSG_COOKIE_REPLY);
+            cookie.finish();
+        }
     }
 
     // ⑥ 走一遍完整入口：必须在网线上发出 148 字节握手包
@@ -1202,6 +1266,422 @@ static void test_wg_protocol_flags() {
 }
 
 // ---------------------------------------------------------------------------
+// 12. 严格输入校验：尾随垃圾 / 多余段 / 溢出必须被拒绝
+// ---------------------------------------------------------------------------
+static void test_strict_input_validation() {
+    SECTION("严格输入校验（尾随垃圾 / 段数 / 溢出）");
+
+    unsigned int addr = 0;
+    int plen = -1;
+    unsigned char p6[16];
+    int plen6 = -1;
+
+    // 合法值仍然必须通过
+    CHECK_EQ(parse_ipv4_prefix("192.168.1.0/24", &addr, &plen), 0);
+    CHECK_EQ(parse_ipv4_prefix("0.0.0.0/0", &addr, &plen), 0);
+    CHECK_EQ(parse_ipv4_prefix("255.255.255.255/32", &addr, &plen), 0);
+
+    // 前缀长度：尾随垃圾、空白、符号、空串一律拒绝
+    CHECK_EQ(parse_ipv4_prefix("192.168.1.0/24x", &addr, &plen), -2);
+    CHECK_EQ(parse_ipv4_prefix("192.168.1.0/2 4", &addr, &plen), -2);
+    CHECK_EQ(parse_ipv4_prefix("192.168.1.0/+24", &addr, &plen), -2);
+    CHECK_EQ(parse_ipv4_prefix("192.168.1.0/", &addr, &plen), -2);
+    CHECK_EQ(parse_ipv4_prefix("192.168.1.0/99999999999999999999", &addr, &plen), -2);
+
+    // 地址：多余段 / 空段 / 缺段 / 多个斜杠
+    CHECK_EQ(parse_ipv4_prefix("1.2.3.4.5/24", &addr, &plen), -3);
+    CHECK_EQ(parse_ipv4_prefix("1..3.4/24", &addr, &plen), -3);
+    CHECK_EQ(parse_ipv4_prefix("1.2.3./24", &addr, &plen), -3);
+    CHECK_EQ(parse_ipv4_prefix(".1.2.3/24", &addr, &plen), -3);
+    CHECK_EQ(parse_ipv4_prefix("1.2.3/24", &addr, &plen), -3);
+    CHECK_EQ(parse_ipv4_prefix("1.2.3.4/24/8", &addr, &plen), -3);
+    CHECK_EQ(parse_ipv4_prefix("1.2.3.4x/24", &addr, &plen), -3);
+
+    // IPv6 前缀长度同样严格
+    CHECK_EQ(parse_ipv6_prefix("2400:cb00::/48", p6, &plen6), 0);
+    CHECK_EQ(parse_ipv6_prefix("2400:cb00::/48x", p6, &plen6), -2);
+    CHECK_EQ(parse_ipv6_prefix("2400:cb00::/", p6, &plen6), -2);
+    CHECK_EQ(parse_ipv6_prefix("2400:cb00::/4 8", p6, &plen6), -2);
+    CHECK_EQ(parse_ipv6_prefix("2400:cb00::/48/8", p6, &plen6), -3);
+    CHECK_EQ(parse_ipv6_prefix("/48", p6, &plen6), -3);
+
+    // 命令行数值：atoi 会接受的 "443x"/"5x" 现在必须报错退出
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.0/30", "443x", "1"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.0/30", "1", "5x"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.0/30", "1",
+                                               "99999999999999999999"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.0/30", " 1", "1"}), 1);
+
+    // 超时参数：只接受有限正数
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--tcp-timeout=abc",
+                                               "127.0.0.1", "1", "1"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--tcp-timeout=0",
+                                               "127.0.0.1", "1", "1"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--udp-timeout=nan",
+                                               "127.0.0.1", "1", "1"}), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 13. 目标格式化与状态文本
+// ---------------------------------------------------------------------------
+static void test_target_formatting() {
+    SECTION("cp_format_target / cp_status_text");
+
+    char host[128];
+    char hp[160];
+
+    cp_format_target("2400:cb00::1", 443, host, sizeof(host), hp, sizeof(hp));
+    CHECK_STREQ(host, "[2400:cb00::1]");
+    CHECK_STREQ(hp, "[2400:cb00::1]:443");
+
+    cp_format_target("192.168.1.1", 22, host, sizeof(host), hp, sizeof(hp));
+    CHECK_STREQ(host, "192.168.1.1");
+    CHECK_STREQ(hp, "192.168.1.1:22");
+
+    // 含冒号但不是 IPv6 字面量（例如主机名）不应被加方括号
+    cp_format_target("example.com", 80, host, sizeof(host), hp, sizeof(hp));
+    CHECK_STREQ(host, "example.com");
+    CHECK_STREQ(hp, "example.com:80");
+
+    char st[64];
+    char det[192];
+    cp_status_text(RP_PROTO_TCP, RP_ERR_TIMEOUT, 0, st, sizeof(st), det, sizeof(det));
+    CHECK_STREQ(st, "连接失败");
+
+    cp_status_text(RP_PROTO_WG, CP_ERR_WG_NOT_WG, 0, st, sizeof(st), det, sizeof(det));
+    CHECK_STREQ(st, "WG无有效回包");
+
+    cp_status_text(RP_PROTO_WG, RP_OK, WG_MSG_HANDSHAKE_RESPONSE, st, sizeof(st), det, sizeof(det));
+    CHECK_STREQ(st, "WG握手响应(0x02)");
+
+    cp_status_text(RP_PROTO_WG, RP_OK, 0x7f, st, sizeof(st), det, sizeof(det));
+    CHECK_STREQ(st, "WG未知报文(0x7f)");
+
+    cp_status_text(RP_PROTO_UDP, CP_ERR_UDP_ICMP, 0, st, sizeof(st), det, sizeof(det));
+    CHECK_STREQ(st, "UDP端口不可达");
+}
+
+// ---------------------------------------------------------------------------
+// 14. CSV 转义端到端：含逗号的主机名必须仍是一列
+// ---------------------------------------------------------------------------
+static void test_csv_escaping_end_to_end() {
+    SECTION("CSV 转义（含逗号的目标）");
+
+    // "a,b" 不是 CIDR，按单主机处理；解析必然失败，但结果行必须被正确转义
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "a,b", "1", "1"}), 0);
+
+    std::string line = first_csv_line("rtts.csv");
+    printf("   CSV 首行: %s\n", line.c_str());
+
+    std::vector<std::string> fields;
+    CHECK(csv_split_line(line, fields));
+    CHECK_EQ((int)fields.size(), 5);       // ip,host,hostport,延迟,detail
+    CHECK_STREQ(fields[0], "a,b");         // 没有被逗号劈成两列
+    CHECK_STREQ(fields[1], "a,b");
+    CHECK(fields[3] == "无法解析主机名");
+    CHECK(!fields[4].empty());             // 诊断列应有 getaddrinfo 细节
+
+    // 引号也要能被正确还原
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "q\"uote", "1", "1"}), 0);
+    line = first_csv_line("rtts.csv");
+    CHECK(csv_split_line(line, fields));
+    CHECK_STREQ(fields[0], "q\"uote");
+}
+
+// ---------------------------------------------------------------------------
+// 15. 采样去重：小网段不允许生成超过地址数的目标
+// ---------------------------------------------------------------------------
+static void test_sampling_dedup() {
+    SECTION("随机采样去重 / 小网段边界");
+
+    // /30 只有 4 个地址，请求 10 个必须被明确拒绝（而不是静默重复测试）
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.0/30", "1", "10"}), 1);
+
+    // 不显式给数量时，默认值 10 只作为上限：/32 应收敛成 1 个目标而不是报错
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.1/32", "1"}), 0);
+    CHECK_EQ(count_csv_rows("rtts.csv"), 1);
+
+    // 显式要求超量仍然必须报错
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.1/32", "1", "10"}), 1);
+
+    // 请求 4 个恰好覆盖整段
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "127.0.0.0/30", "1", "4"}), 0);
+    CHECK_EQ(count_csv_rows("rtts.csv"), 4);
+
+    // IPv6 /126 同样只有 4 个地址
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "2400:cb00:2049::/126",
+                                               "1", "9"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "2400:cb00:2049::/126",
+                                               "1", "4"}), 0);
+    CHECK_EQ(count_csv_rows("rtts.csv"), 4);
+}
+
+// ---------------------------------------------------------------------------
+// 16. PRNG 并发安全：多线程同时生成随机地址不得因丢失更新产生重复
+// ---------------------------------------------------------------------------
+static void test_random_concurrency() {
+    SECTION("PRNG 并发安全（generate_random_ipv6）");
+
+    unsigned char prefix[16];
+    int plen = 0;
+    CHECK_EQ(parse_ipv6_prefix("2400:cb00:2049::/48", prefix, &plen), 0);
+
+    const int kThreads = 8;
+    const int kPerThread = 2000;
+    std::vector<std::vector<std::string> > buckets((size_t)kThreads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        buckets[(size_t)t].reserve((size_t)kPerThread);
+        threads.emplace_back([t, &prefix, plen, &buckets]() {
+            char buf[INET6_ADDRSTRLEN];
+            for (int i = 0; i < kPerThread; ++i) {
+                generate_random_ipv6(prefix, plen, buf, sizeof(buf));
+                buckets[(size_t)t].push_back(std::string(buf));
+            }
+        });
+    }
+    for (size_t i = 0; i < threads.size(); ++i) threads[i].join();
+
+    std::unordered_set<std::string> seen;
+    bool all_nonempty = true;
+    for (int t = 0; t < kThreads; ++t) {
+        for (size_t i = 0; i < buckets[(size_t)t].size(); ++i) {
+            if (buckets[(size_t)t][i].empty()) all_nonempty = false;
+            seen.insert(buckets[(size_t)t][i]);
+        }
+    }
+    CHECK(all_nonempty);
+    CHECK_EQ((long long)seen.size(), (long long)(kThreads * kPerThread));
+}
+
+// ---------------------------------------------------------------------------
+// 17. 多线程并发探测：时钟初始化 / Winsock 一次性初始化路径回归
+// ---------------------------------------------------------------------------
+static void test_concurrent_probes() {
+    SECTION("多线程并发探测（时钟/Winsock 初始化）");
+
+    sock_t listen_fd = SOCK_INVALID;
+    int port = 0;
+    if (!listener_start(&listen_fd, &port)) {
+        ++g_fail;
+        printf("   [FAIL] 无法开启监听端口\n");
+        return;
+    }
+    AcceptLoop loop;
+    loop.start(listen_fd);
+
+    const int kThreads = 8;
+    std::atomic<int> ok(0);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([port, &ok]() {
+            double delay = 0.0;
+            if (test_telnet_delay("127.0.0.1", port, &delay) == 0 && delay >= 0.0) {
+                ok.fetch_add(1);
+            }
+        });
+    }
+    for (size_t i = 0; i < threads.size(); ++i) threads[i].join();
+    CHECK_EQ(ok.load(), kThreads);
+
+    loop.finish();
+    sock_close(listen_fd);
+}
+
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// 18. 高 fd（>= FD_SETSIZE）回归：poll 路径不得越界
+// ---------------------------------------------------------------------------
+static void test_high_fd_poll() {
+    SECTION("高 fd（>= FD_SETSIZE）poll 回归");
+
+    sock_t listen_fd = SOCK_INVALID;
+    int port = 0;
+    if (!listener_start(&listen_fd, &port)) {
+        ++g_fail;
+        printf("   [FAIL] 无法开启监听端口\n");
+        return;
+    }
+    AcceptLoop loop;
+    loop.start(listen_fd);
+
+    UdpEchoServer echo;
+    bool echo_ok = echo.start();
+    CHECK(echo_ok);
+
+    // 先占住低号 fd，使后续新建的客户端 socket fd >= 1030
+    std::vector<int> held;
+    const int kTargetFd = 1030;
+    while (true) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd < 0) break;
+        held.push_back(fd);
+        if (fd >= kTargetFd) break;
+    }
+    int highest = held.empty() ? -1 : held.back();
+
+    if (highest < 1024) {
+        printf("   当前环境 fd 上限不足（最高 %d < 1024），跳过高 fd 用例\n", highest);
+    } else {
+        double delay = 0.0;
+        CHECK_EQ(test_telnet_delay("127.0.0.1", port, &delay), 0);
+        CHECK(delay >= 0.0);
+
+        if (echo_ok) {
+            unsigned char payload[1] = {0};
+            unsigned char rt = 0;
+            double d2 = 0.0;
+            CHECK_EQ(test_udp_delay("127.0.0.1", echo.port, payload, sizeof(payload),
+                                    &d2, &rt, RP_BUDGET_MS), 0);
+            CHECK_EQ((int)rt, 'p');
+        }
+    }
+
+    for (size_t i = 0; i < held.size(); ++i) close(held[i]);
+    if (echo_ok) echo.finish();
+    loop.finish();
+    sock_close(listen_fd);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 19. --max-delay 过滤
+// ---------------------------------------------------------------------------
+static void test_max_delay_filter() {
+    SECTION("--max-delay 过滤");
+
+    sock_t listen_fd = SOCK_INVALID;
+    int port = 0;
+    if (!listener_start(&listen_fd, &port)) {
+        ++g_fail;
+        printf("   [FAIL] 无法开启监听端口\n");
+        return;
+    }
+    AcceptLoop loop;
+    loop.start(listen_fd);
+
+    // 阈值足够大：成功目标正常输出
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--output=md_hi.csv",
+                                               "--max-delay=100000", "127.0.0.1", s_port(port), "1"}), 0);
+    CHECK_EQ(count_csv_rows("md_hi.csv"), 1);
+
+    // 阈值极小（100ns）：成功目标也不输出，只剩表头（库模式无表头，0 行）
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--output=md_lo.csv",
+                                               "--max-delay=0.0001", "127.0.0.1", s_port(port), "1"}), 0);
+    CHECK_EQ(count_csv_rows("md_lo.csv"), 0);
+
+    // 失败目标即使阈值很大也不能输出
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--output=md_fail.csv",
+                                               "--max-delay=100000", "no-such-host.invalid.", "80", "1"}), 0);
+    CHECK_EQ(count_csv_rows("md_fail.csv"), 0);
+
+    // 参数校验
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--max-delay=abc", "127.0.0.1", "1", "1"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--max-delay=-1", "127.0.0.1", "1", "1"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--max-delay=", "127.0.0.1", "1", "1"}), 1);
+
+    loop.finish();
+    sock_close(listen_fd);
+}
+
+// ---------------------------------------------------------------------------
+// 20. --resume：跳过已测目标并保留旧行
+// ---------------------------------------------------------------------------
+static void test_resume() {
+    SECTION("--resume 续扫");
+
+    sock_t listen_fd = SOCK_INVALID;
+    int port = 0;
+    if (!listener_start(&listen_fd, &port)) {
+        ++g_fail;
+        printf("   [FAIL] 无法开启监听端口\n");
+        return;
+    }
+    AcceptLoop loop;
+    loop.start(listen_fd);
+
+    const std::string out = "resume_test.csv";
+    remove(out.c_str());
+
+    // 第一轮：只测 127.0.0.1
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--output=" + out,
+                                               "127.0.0.1", s_port(port), "1"}), 0);
+    CHECK_EQ(count_csv_rows(out.c_str()), 1);
+
+    // 第二轮：整段 /30 共 4 个目标，跳过已测的 127.0.0.1，最终 4 行
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--output=" + out, "--resume",
+                                               "--full", "127.0.0.0/30", s_port(port), "1"}), 0);
+    CHECK_EQ(count_csv_rows(out.c_str()), 4);
+
+    // 第三轮：全部已测，仍以 0 退出且行数不变
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--output=" + out, "--resume",
+                                               "--full", "127.0.0.0/30", s_port(port), "1"}), 0);
+    CHECK_EQ(count_csv_rows(out.c_str()), 4);
+
+    loop.finish();
+    sock_close(listen_fd);
+}
+
+// ---------------------------------------------------------------------------
+// 21. --wg-key-file 读取 WireGuard 配置
+// ---------------------------------------------------------------------------
+static void test_wg_key_file() {
+    SECTION("--wg-key-file 读取 WireGuard 配置");
+
+    const std::string KEY_B64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const char *conf = "wg_test.conf";
+    const char *bad = "wg_bad.conf";
+    remove(conf);
+    remove(bad);
+
+    FILE *f = fopen(conf, "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fprintf(f, "[Interface]\nPrivateKey = %s\nAddress = 172.16.0.2/32\n\n"
+                   "[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\n",
+                KEY_B64.c_str(), WG_WARP_PEER_KEY_B64);
+        fclose(f);
+    }
+    f = fopen(bad, "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fprintf(f, "[Peer]\nPublicKey = %s\n", WG_WARP_PEER_KEY_B64);
+        fclose(f);
+    }
+
+    UdpEchoServer echo;
+    if (!echo.start()) {
+        ++g_fail;
+        printf("   [FAIL] 无法开启 UDP 回声服务\n");
+    } else {
+        echo.reply_first.store(WG_MSG_HANDSHAKE_RESPONSE);
+        echo.reply_len.store(92);
+        int before = echo.recv_count.load();
+        CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--wg", "--wg-key-file=wg_test.conf",
+                                                   "--output=wg_conf_test.csv",
+                                                   "127.0.0.1", s_port(echo.port), "1"}), 0);
+        CHECK_EQ(echo.recv_count.load(), before + 1);
+        CHECK_EQ(echo.last_len.load(), (int)WG_HANDSHAKE_LEN);
+        CHECK_EQ(echo.last_first.load(), WG_MSG_HANDSHAKE_INITIATION);
+        echo.finish();
+    }
+
+    // 配置文件缺少 PrivateKey / 路径为空必须报错退出
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--wg", "--wg-key-file=wg_bad.conf",
+                                               "127.0.0.1", "1", "1"}), 1);
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--wg", "--wg-key-file=",
+                                               "127.0.0.1", "1", "1"}), 1);
+    // 配置不存在
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "--wg", "--wg-key-file=no_such_wg.conf",
+                                               "127.0.0.1", "1", "1"}), 1);
+    // -h 短选项
+    CHECK_EQ(run_main(std::vector<std::string>{"cidr-ping", "-h"}), 0);
+
+    remove(conf);
+    remove(bad);
+}
+
+// ---------------------------------------------------------------------------
 int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
@@ -1221,6 +1701,18 @@ int main(int argc, char *argv[]) {
     test_wireguard_primitives();
     test_wireguard_handshake();
     test_wg_protocol_flags();
+    test_strict_input_validation();
+    test_target_formatting();
+    test_csv_escaping_end_to_end();
+    test_sampling_dedup();
+    test_random_concurrency();
+    test_concurrent_probes();
+#ifndef _WIN32
+    test_high_fd_poll();
+#endif
+    test_max_delay_filter();
+    test_resume();
+    test_wg_key_file();
 
     printf("\n----------------------------------------\n");
     printf("通过: %d, 失败: %d\n", g_pass, g_fail);

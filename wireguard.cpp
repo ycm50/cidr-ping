@@ -342,6 +342,7 @@ static void fe_inv(fe o, const fe i) {
 bool wg_x25519(unsigned char out[32],
                const unsigned char scalar[32],
                const unsigned char point[32]) {
+    if (out == NULL || scalar == NULL || point == NULL) return false;
     u8 z[32];
     fe x, a, b, c, d, e, f;
 
@@ -607,7 +608,15 @@ bool wg_aead_encrypt(unsigned char *out,
     size_t aadpad = (16 - (aadlen % 16)) % 16;
     size_t ctpad  = (16 - (msglen % 16)) % 16;
 
-    std::vector<u8> buf(aadlen + aadpad + msglen + ctpad + 16, 0);
+    // 防止各长度相加时 size_t 溢出导致分配过小、随后 memcpy 越界
+    const size_t kMaxSize = (size_t)-1;
+    if (aadlen > kMaxSize - aadpad) return false;
+    size_t aad_total = aadlen + aadpad;
+    if (msglen > kMaxSize - ctpad) return false;
+    size_t msg_total = msglen + ctpad;
+    if (aad_total > kMaxSize - msg_total || aad_total + msg_total > kMaxSize - 16) return false;
+
+    std::vector<u8> buf(aad_total + msg_total + 16, 0);
     size_t off = 0;
     if (aadlen) { memcpy(&buf[off], aad, aadlen); off += aadlen; }
     off += aadpad;
